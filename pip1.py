@@ -93,7 +93,8 @@ class PIP1 (PtProtocol):
         0x06: "PushButton Report",
         0x0D: "Full Self-Cap Input Report",
         0x0E: "Tracking Heat Map Mode Input Report",
-        0x0F: "Sensor Data Mode Input Report"
+        0x0F: "Sensor Data Mode Input Report",
+        0x45: "Debug Report"
     }
 
     def __init__(self):

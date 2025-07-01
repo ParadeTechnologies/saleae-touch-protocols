@@ -21,9 +21,9 @@ want to decode. In the screen shot the default analyzer name,
     or disable columns.
 
 ## Column Meanings
-The data table column order can not be controled by the HLA. When it makes
+The data table column order can not be controlled by the HLA. When it makes
 sense a column heading is reused across protocols to limit the total number
-of data table columns. We hope the column names are self explanitory. Below
+of data table columns. We hope the column names are self explanatory. Below
 are a few notes on the less obvious names.
 * "R " prefix: response or report packet.
 * "C " prefix: command packet.

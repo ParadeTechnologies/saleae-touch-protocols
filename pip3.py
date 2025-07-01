@@ -46,6 +46,7 @@ class PIP3 (PtProtocol):
             0x15: "Flash Info",
             0x16: "Execute",
             0x17: "Get Last Errno",
+            0x1A: "Flash Ioctl",
             0x20: "Get Data Block CRC",
             0x22: "Get Data Block",
             0x23: "Set Data Block",
@@ -111,12 +112,11 @@ class PIP3 (PtProtocol):
         self.unstitched_async_data = []
 
         # PIP3 Command
-        self.pip3_min_cmd_packet_len = 14
         self.idx_frpt_mrpt = 3 # Special. Only in first report.
-        self.cmd_register_header_len = 6
         self.cmd_output_header_len = 5
         self.cmd_header_len = 4
         self.cmd_footer_len = 2
+        self.min_cmd_pip_len = 6
 
         self.idx_len_lsb = 0
         self.idx_len_msb = 1
@@ -149,13 +149,21 @@ class PIP3 (PtProtocol):
         packet_len = len(packet["data"])
         if packet_len < self.reset_sentinel_len:
             print("Unknown packet. Less than two bytes")
-        elif(packet_len == self.reset_sentinel_len and packet["read"] is True):
+            return
+
+        report_length = packet["data"][self.rsp_idx_len_lsb]
+        report_length += (packet["data"][self.rsp_idx_len_msb] << 8)
+        if (report_length > len(packet["data"])):
+            return
+
+        if((packet_len == self.reset_sentinel_len or report_length == 0x0) and packet["read"] is True):
             # PIP3 Firmware Reset Sentinel.
             if ((packet["data"][0] == 0x00) and (packet["data"][1] == 0x00)):
                 self.transaction_start_time = packet["start_time"]
                 self.transaction_end_time = packet["end_time"]
                 self.cmd_cmd = None
                 self.cmd_cmd_name = "FW Reset Sentinel"
+                self.rsp_status = None
                 self.expecting_cmd_response = False
                 self.append_frame(hla_frames, "PIP3", "")
         elif packet["write"] is True:
@@ -312,6 +320,10 @@ class PIP3 (PtProtocol):
             self.expecting_cmd_response = False
             self.append_frame(hla_frames, "PIP3 Error", "PIP3 command with no response")
 
+        # Check the report is 
+        if data_len < offset + self.min_cmd_pip_len:
+            return
+
          # Check for Report ID
         if packet["data"][offset - 1] != PIP3.HID_REPORT_ID:
             return
@@ -359,7 +371,6 @@ class PIP3 (PtProtocol):
         Parse the given data byte as a PIP3 response. If the given data is the end of the
         response add a Saleae logic bubble frame for the command and response.
         """
-
         pkt_frpt = (packet["data"][self.idx_frpt_mrpt] & PIP3.FRPT_MASK) >> 1
         pkt_mrpt = (packet["data"][self.idx_frpt_mrpt] & PIP3.MRPT_MASK)
 
@@ -406,10 +417,10 @@ class PIP3 (PtProtocol):
                 )
             else:
                 self.pip3_parse_response_header()
-                self.pip3_parse_response_crc()
                 self.pip3_remove_zero_padding()
-                self.pip3_extract_rsp_payload()
                 if not self.pip3_is_valid_rsp_len():
                     self.append_frame(hla_frames,"PIP3 Error", "Invalid PIP3 Length of Payload")
-                else:
-                    self.append_frame(hla_frames, "PIP3", "")
+                    return
+                self.pip3_parse_response_crc()
+                self.pip3_extract_rsp_payload()
+                self.append_frame(hla_frames, "PIP3", "")

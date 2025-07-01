@@ -24,8 +24,8 @@ class PtTouchHLA(HighLevelAnalyzer):
         ["Fatal", "None", "Warning", "Info", "Debug", "Trace"], label="Terminal Verbose Level"
     )
 
-    enable_hid_pip3_reports = ChoicesSetting(
-        ["No", "Yes"], label="Include PIP3 Reports in HID Analyzer"
+    enable_hid_report_id_parsing = ChoicesSetting(
+        ["No", "Yes"], label="Include Report ID in HID Analyzer"
     )
 
     SUPPORTED_PROTOCOLS = {
@@ -42,7 +42,7 @@ class PtTouchHLA(HighLevelAnalyzer):
             "format": "{{data.Cmd_Name}}"
         },
         "HID1 Error": {
-            "format": "ERROR: {{data.Cmd_Name}}"
+            "format": "ERROR: {{data.ZMsg}}"
         },
         "sentinel": {
             "format": "FW Reset Sentinel"
@@ -83,12 +83,12 @@ class PtTouchHLA(HighLevelAnalyzer):
             print(f"ERROR: Unknown Protocol Setting {self.selected_protocol}")
         self.protocol.set_verbose_level(self.selected_debug_level)
         if self.selected_protocol == "HID-I2C":
-            print(self.enable_hid_pip3_reports)
-            if self.enable_hid_pip3_reports == "No":
-                self.protocol.enable_hid_pip3_reports = False
+            print(self.enable_hid_report_id_parsing)
+            if self.enable_hid_report_id_parsing == "No":
+                self.protocol.enable_hid_report_id_parsing = False
                 print("false")
             else:
-                self.protocol.enable_hid_pip3_reports = True
+                self.protocol.enable_hid_report_id_parsing = True
                 print("true")
 
     def decode(self, frame: AnalyzerFrame):
