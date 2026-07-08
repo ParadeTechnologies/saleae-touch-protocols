@@ -25,6 +25,7 @@ class HID1 (PtProtocol):
     IDX_INPUT_REPORT_ID = 2
 
     # HID Command Constants Common to Cmd and Out Formats
+    LEN_REGISTER_ADDRESS_FIELD = 2
     IDX_REGISTER_ADDRESS_LSB = 0
     IDX_REGISTER_ADDRESS_MSB = 1
 
@@ -168,8 +169,8 @@ class HID1 (PtProtocol):
             self.transaction_end_time = packet["end_time"]
             self.register_address = packet["data"][HID1.IDX_REGISTER_ADDRESS_LSB]
             self.register_address += (packet["data"][HID1.IDX_REGISTER_ADDRESS_MSB] << 8)
-            if self.register_address == HID1.REGISTER_ADDRESS_HID_DESCRIPTOR \
-                    or self.register_address == HID1.REGISTER_ADDRESS_REPORT_DESCRIPTOR:
+            if packet_len == HID1.LEN_REGISTER_ADDRESS_FIELD and (self.register_address == HID1.REGISTER_ADDRESS_HID_DESCRIPTOR \
+                    or self.register_address == HID1.REGISTER_ADDRESS_REPORT_DESCRIPTOR):
                 self.hid_descriptor_request_active = True
                 self.cmd_cmd_name = HID1.REGISTER_DICT.get(self.register_address)
                 self.cmd_len = packet_len
