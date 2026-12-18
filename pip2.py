@@ -30,6 +30,10 @@ class PIP2 (PtProtocol):
         0x17: "Get Last Error No",
         0x18: "Exit Host Mode",
         0x19: "Read GPIO",
+        0x40: "Set DBG Parameter",
+        0x41: "Get DBG Parameter",
+        0x42: "Set DDI Reg",
+        0x43: "Get DDI Reg"
     }
 
     def __init__(self):
