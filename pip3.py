@@ -111,14 +111,20 @@ class PIP3 (PtProtocol):
         self.expecting_cmd_response = False
         self.cmd_end_time = None
         
-        # PIP3 Unsolicited Async reports
+        # True while pkt_data holds an async report.
         self.async_rsp = False
-        self.rsp_initiated = False
-        self.rsp_interrupted = False
-        self.unstitched_async_data = []
+
+        # Stitched segments, kept per HID report ID so that async and solicited
+        # reports can interleave. None means no first segment has been seen.
+        self.rsp_buffers = {
+            PIP3.RSP_HID_RPT_ID_ASYNC: None,
+            PIP3.RSP_HID_RPT_ID_SOLICITED: None,
+        }
+        # Report ID with segments received but no frame output yet.
+        self.open_rpt_id = None
 
         # PIP3 Command
-        self.idx_frpt_mrpt = 3 # Special. Only in first report.
+        self.idx_frpt_mrpt = 3
         self.cmd_output_header_len = 5
         self.cmd_header_len = 4
         self.cmd_footer_len = 2
@@ -142,8 +148,8 @@ class PIP3 (PtProtocol):
         self.rsp_idx_mdata_tag_seq = 2
         self.rsp_idx_cmd_id = 3
         self.rsp_idx_cmd_status = 4
-        self.rsp_offset_crc_msb = -1
-        self.rsp_offset_crc_lsb = -2
+        self.rsp_offset_crc_msb = -2
+        self.rsp_offset_crc_lsb = -1
 
         self.reset_sentinel_len = 2
 
@@ -167,11 +173,10 @@ class PIP3 (PtProtocol):
         report_length = packet["data"][self.rsp_idx_len_lsb]
         report_length += (packet["data"][self.rsp_idx_len_msb] << 8)
 
-        if report_length != len(packet["data"]):
-            return
-
-        if (report_length == 0x0 and packet["read"] is True):
+        if report_length == 0:
             # PIP3 Firmware Reset Sentinel.
+            self.rsp_buffers = dict.fromkeys(self.rsp_buffers)
+            self.open_rpt_id = None
             self.transaction_start_time = packet["start_time"]
             self.transaction_end_time = packet["end_time"]
             self.cmd_cmd = None
@@ -179,33 +184,28 @@ class PIP3 (PtProtocol):
             self.rsp_status = None
             self.expecting_cmd_response = False
             self.append_frame(hla_frames, "PIP3", "")
+            return
 
-        elif packet["data"][PIP3.IDX_RSP_HID_RPT_ID] == PIP3.RSP_HID_RPT_ID_ASYNC:
-            if (self.expecting_cmd_response is True):
+        if report_length != len(packet["data"]):
+            return
+        if report_length <= self.idx_frpt_mrpt:
+            self.debug("Unknown packet. Too short for a PIP3 response")
+            return
+
+        report_id = packet["data"][PIP3.IDX_RSP_HID_RPT_ID]
+
+        if report_id in self.rsp_buffers:
+            if self.open_rpt_id not in (None, report_id):
+                self.handle_packet_interrupt(hla_frames)
+            if report_id == PIP3.RSP_HID_RPT_ID_ASYNC and self.expecting_cmd_response:
+                # Async report arrived before the command response.
                 self.transaction_end_time = self.cmd_end_time
                 self.expecting_cmd_response = False
                 self.append_frame(hla_frames, "PIP3", "")
-            self.async_rsp = True
-            self.process_response(hla_frames, packet)
-
-        elif packet["data"][PIP3.IDX_RSP_HID_RPT_ID] == PIP3.RSP_HID_RPT_ID_ASYNC:
-            if (self.expecting_cmd_response is True):
-                self.transaction_end_time = self.cmd_end_time
-                self.expecting_cmd_response = False
-                self.append_frame(hla_frames, "PIP3", "")
-            self.async_rsp = True
-            self.process_response(hla_frames, packet)
-
-        elif packet["data"][PIP3.IDX_RSP_HID_RPT_ID] == PIP3.RSP_HID_RPT_ID_SOLICITED:
-            # Solicited response interrupts Unsolicited report
-            if self.async_rsp is True:
-                self.handle_packet_interrupt(packet, hla_frames)
-            self.async_rsp = False
             self.process_response(hla_frames, packet)
 
         elif self.expecting_cmd_response is True:
             self.expecting_cmd_response = False
-            self.rsp_initiated = False
             if self.transaction_start_time is None:
                 self.transaction_start_time = packet["start_time"]
             if (self.transaction_end_time is None or
@@ -214,22 +214,16 @@ class PIP3 (PtProtocol):
                 self.transaction_end_time = packet["end_time"]
             self.append_frame(hla_frames, "PIP3 Error", "PIP3 command with no response")
 
-    def pip3_stitch(self, data):
-        """
-        Adds a HID input report to the PIP3 packet. See 001-30009 for details on how a
-        PIP3 response packet can be broken up into multiple HID input reports.
-        """
-        self.pkt_data.extend(data[self.cmd_header_len:])
-
     def pip3_extract_rsp_payload(self):
         """
         Get the payload data bytes from the PIP3 response.
         """
         # Async Reports do not contain a Status byte
         offset = -1 if self.async_rsp else 0
+        self.async_rsp = False
 
         payload_end_idx = self.rsp_len - self.rsp_footer_len
-        if payload_end_idx > self.idx_rsp_payload_start:
+        if payload_end_idx > self.idx_rsp_payload_start + offset:
             self.rsp_payload = "0x " + " ".join([f"{x:02X}" \
                 for x in self.pkt_data[self.idx_rsp_payload_start + offset:payload_end_idx]])
 
@@ -249,7 +243,6 @@ class PIP3 (PtProtocol):
         # async reports do not contain a status byte
         if self.async_rsp is True:
             self.rsp_status = None
-            self.async_rsp = False
             self.cmd_cmd = self.pkt_data[self.rsp_idx_cmd_id] & PIP3.PIP_3_HEADER_CMD_ID_MASK
             if self.cmd_cmd in PIP3.ASYNC_RPT_DICT:
                 self.cmd_cmd_name = PIP3.ASYNC_RPT_DICT.get(self.cmd_cmd)
@@ -259,31 +252,33 @@ class PIP3 (PtProtocol):
             self.cmd_cmd = self.pkt_data[self.rsp_idx_cmd_id] & PIP3.PIP_3_HEADER_CMD_ID_MASK
             self.cmd_cmd_name = PIP3.CMD_DICT.get(self.cmd_cmd)
 
-    def handle_packet_interrupt(self, packet, hla_frames):
+    def handle_packet_interrupt(self, hla_frames):
         """
-        Async Report handling when interrupted by commands and Solicited responses
+        Output a frame for the segments received so far when a report is interrupted by a
+        command or by the other report type. The segments stay in rsp_buffers so that
+        stitching can resume.
         """
-        if self.transaction_start_time is None:
-            self.transaction_start_time = packet["start_time"]
+        report_id = self.open_rpt_id
+        self.open_rpt_id = None
+        # Copy, because parsing trims pkt_data.
+        self.pkt_data = self.rsp_buffers[report_id][:]
+        if len(self.pkt_data) < self.rsp_min_len:
+            return
+
+        self.async_rsp = report_id == PIP3.RSP_HID_RPT_ID_ASYNC
         self.transaction_end_time = self.rsp_end_time
-        if (self.transaction_end_time is None or
-                (self.transaction_start_time is not None and
-                self.transaction_end_time <= self.transaction_start_time)):
-            self.transaction_end_time = packet["end_time"]
-        self.rsp_interrupted = True
-        self.unstitched_async_data = self.pkt_data[:]
         self.pip3_parse_response_header()
         self.pip3_remove_zero_padding()
         self.pip3_extract_rsp_payload()
+        self.expecting_cmd_response = False
         self.append_frame(hla_frames, "PIP3", "")
 
     def pip3_parse_response_crc(self):
         """
         Extracts the crc of a complete response
         """
-        if self.rsp_initiated is False:
-            self.rsp_crc = self.pkt_data[self.rsp_len + self.rsp_offset_crc_lsb]
-            self.rsp_crc += (self.pkt_data[self.rsp_len + self.rsp_offset_crc_msb] << 8)
+        self.rsp_crc = self.pkt_data[self.rsp_len + self.rsp_offset_crc_lsb]
+        self.rsp_crc += (self.pkt_data[self.rsp_len + self.rsp_offset_crc_msb] << 8)
 
     def pip3_remove_zero_padding(self):
         """
@@ -296,7 +291,7 @@ class PIP3 (PtProtocol):
         """
         Validated the PIP3 length of Payload
         """
-        valid = len(self.pkt_data) == self.rsp_len
+        valid = len(self.pkt_data) == self.rsp_len and self.rsp_len >= self.rsp_min_len
         if not valid:
             self.debug(f'PIP Data Length {len(self.pkt_data)} != reported PIP3 Length of Payload {self.rsp_len}')
         return valid
@@ -327,8 +322,8 @@ class PIP3 (PtProtocol):
             self.append_frame(hla_frames, "PIP3 Error", "ERROR: Short Write Packet")
             return
 
-        if self.rsp_initiated is True:
-            self.handle_packet_interrupt(packet, hla_frames)
+        if self.open_rpt_id is not None:
+            self.handle_packet_interrupt(hla_frames)
 
         # If expecting_cmd_response is True there may have been a command that did not
         # receive a response. In this case output a command frame for the data we have.
@@ -390,17 +385,18 @@ class PIP3 (PtProtocol):
         if (self.cmd_len > (self.cmd_header_len + self.cmd_footer_len)):
             self.cmd_payload = "0x " + " ".join([f"{x:02X}" for x in \
                 packet["data"][offset + self.cmd_header_len:payload_end_idx]])
-        self.expecting_cmd_response = True 
+        self.expecting_cmd_response = True
+        self.rsp_buffers[PIP3.RSP_HID_RPT_ID_SOLICITED] = None
         self.cmd_seq = packet["data"][offset + self.idx_mdata_tag_seq] & PIP3.PIP_3_HEADER_SEQ_MASK
         self.cmd_tag = (packet["data"][offset + self.idx_mdata_tag_seq] & PIP3.PIP_3_HEADER_TAG_MASK) >> 3
         self.cmd_cmd = packet["data"][offset + self.idx_cmd_id] & PIP3.PIP_3_HEADER_CMD_ID_MASK
         self.cmd_cmd_name = PIP3.CMD_DICT.get(self.cmd_cmd)
-        self.cmd_crc = packet["data"][offset + self.idx_len_lsb + self.cmd_len - self.cmd_footer_len]
-        self.cmd_crc += (packet["data"][offset + self.idx_len_msb + self.cmd_len - self.cmd_footer_len] << 8)
+        crc_idx = offset + self.cmd_len - self.cmd_footer_len
+        self.cmd_crc = (packet["data"][crc_idx] << 8) + packet["data"][crc_idx + 1]
         self.cmd_end_time = packet["end_time"]
 
         # Commands with no response
-        if self.cmd_cmd in self.CMD_NO_RSP_DICT.keys(): # Commands that have no PIP response on successful execution.
+        if self.cmd_cmd in self.CMD_NO_RSP_DICT.keys():
             self.expecting_cmd_response = False
             self.append_frame(hla_frames, "PIP3", "")
 
@@ -409,51 +405,46 @@ class PIP3 (PtProtocol):
         Parse the given data byte as a PIP3 response. If the given data is the end of the
         response add a Saleae logic bubble frame for the command and response.
         """
+        report_id = packet["data"][PIP3.IDX_RSP_HID_RPT_ID]
         pkt_frpt = (packet["data"][self.idx_frpt_mrpt] & PIP3.FRPT_MASK) >> 1
         pkt_mrpt = (packet["data"][self.idx_frpt_mrpt] & PIP3.MRPT_MASK)
+
+        if pkt_frpt:
+            self.rsp_buffers[report_id] = []
+        elif self.rsp_buffers[report_id] is None:
+            self.debug("First segment not captured. Dropping the segment.")
+            return
 
         if pkt_frpt and self.expecting_cmd_response and not self.pip3_valid_rsp_id(packet):
             self.append_frame(hla_frames, "PIP3 Error", "Sent Cmd ID != Response Cmd ID")
 
+        if pkt_frpt or self.open_rpt_id is None:
+            self.rsp_start_time = packet["start_time"]
+            if not self.expecting_cmd_response or self.transaction_start_time is None:
+                self.transaction_start_time = self.rsp_start_time
+
         self.transaction_end_time = packet["end_time"]
         self.rsp_end_time = packet["end_time"]
 
-        if self.transaction_start_time is None:
-            self.transaction_start_time = packet["start_time"]
-
-        if pkt_frpt or self.rsp_interrupted:
-            self.rsp_start_time = packet["start_time"]
-            if self.rsp_interrupted or not self.expecting_cmd_response:
-                self.transaction_start_time = self.rsp_start_time
-            self.pkt_data = []
-            self.rsp_initiated = True
-
-        if (self.expecting_cmd_response or self.rsp_initiated) is False:
-            self.rsp_start_time = packet["start_time"]
-
-        # Stitching interrupted async reports
-        if self.rsp_interrupted and self.async_rsp:
-            self.pkt_data = self.unstitched_async_data[:]
-            self.rsp_interrupted = False
-
-        self.pip3_stitch(packet["data"])
+        self.rsp_buffers[report_id].extend(packet["data"][self.rsp_header_len:])
+        self.open_rpt_id = report_id
 
         if pkt_mrpt:
             return
 
-        if self.async_rsp and self.rsp_start_time < self.transaction_end_time:
-            self.transaction_start_time = self.rsp_start_time
-
+        self.pkt_data = self.rsp_buffers[report_id]
+        self.rsp_buffers[report_id] = None
+        self.open_rpt_id = None
+        self.async_rsp = report_id == PIP3.RSP_HID_RPT_ID_ASYNC
         self.expecting_cmd_response = False
-        self.rsp_interrupted = False
-        self.rsp_initiated = False
+
         if len(self.pkt_data) < self.rsp_min_len:
             self.append_frame(
                 hla_frames,
                 "PIP3",
                 (
                     f"ERROR:Response is shorter ({len(self.pkt_data)}) "
-                    "than the minimum length ({self.rsp_min_len})."
+                    f"than the minimum length ({self.rsp_min_len})."
                 )
             )
             return
